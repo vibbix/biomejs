@@ -3893,20 +3893,23 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         &self,
         params: UpdateSettingsParams,
     ) -> Result<UpdateSettingsResult, WorkspaceError> {
-        {
-            let mut folders = self.client_settings_folders.lock();
-            // Only the scan resolves `"extends": "//"`, so it has to load the
-            // configuration of that folder.
-            match &params.workspace_directory {
-                Some(folder) if !params.configuration.extends_root() => {
-                    folders.insert(params.project_key, folder.to_path_buf());
-                }
-                _ => {
-                    folders.remove(&params.project_key);
-                }
-            }
-        }
-        self.apply_settings(params)
+        let project_key = params.project_key;
+        // Only the scan resolves `"extends": "//"`, so it has to load the
+        // configuration of that folder.
+        let folder = params
+            .workspace_directory
+            .as_ref()
+            .filter(|_| !params.configuration.extends_root())
+            .map(|folder| folder.to_path_buf());
+
+        let result = self.apply_settings(params)?;
+
+        let mut folders = self.client_settings_folders.lock();
+        match folder {
+            Some(folder) => folders.insert(project_key, folder),
+            None => folders.remove(&project_key),
+        };
+        Ok(result)
     }
 
     fn close_project(&self, params: CloseProjectParams) -> Result<(), WorkspaceError> {

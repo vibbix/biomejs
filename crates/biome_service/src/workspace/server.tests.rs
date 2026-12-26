@@ -3108,6 +3108,43 @@ fn scans_keep_client_settings_of_a_nested_folder() {
     assert_eq!(is_linter_enabled(SUBFOLDER), Some(false));
 }
 
+/// Settings that fail to apply don't stop a scan from loading the
+/// configuration file of their folder.
+#[test]
+fn scan_loads_configuration_after_client_settings_fail() {
+    const FOLDER: &str = "/project/packages/a";
+
+    let fs = Arc::new(MemoryFileSystem::default());
+    fs.insert(
+        Utf8PathBuf::from(FOLDER).join("biome.json"),
+        br#"{ "root": false }"#,
+    );
+    let (workspace, project_key) =
+        lsp_workspace_with_project(&fs, ModuleGraphResolutionKind::Modules);
+
+    let result = workspace.update_settings(UpdateSettingsParams {
+        project_key,
+        workspace_directory: Some(BiomePath::new(FOLDER)),
+        configuration: Configuration {
+            root: Some(false.into()),
+            plugins: Some(biome_plugin_loader::Plugins(vec![
+                biome_plugin_loader::PluginConfiguration::Path("./missing.grit".into()),
+            ])),
+            ..Default::default()
+        },
+        extended_configurations: vec![],
+        module_graph_resolution_kind: ModuleGraphResolutionKind::Modules,
+    });
+    assert!(matches!(result, Err(WorkspaceError::PluginErrors(_))));
+
+    scan_without_watching(&workspace, project_key);
+    let db = workspace.get_db();
+    assert!(
+        db.get_nested_settings(project_key, Utf8Path::new(FOLDER))
+            .is_some()
+    );
+}
+
 #[test]
 fn owned_scan_loads_hidden_nested_configuration() {
     let fs = Arc::new(MemoryFileSystem::default());
