@@ -311,3 +311,36 @@ fn config_path_to_nested_default_file_keeps_its_globs() {
         result,
     ));
 }
+
+#[test]
+fn config_path_in_package_accepts_a_stylesheet_of_the_monorepo() {
+    let mut console = BufferConsole::default();
+    let mut fs = TemporaryFs::new("config_path_in_package_accepts_a_stylesheet_of_the_monorepo");
+    fs.create_file("biome.json", r#"{ "root": true }"#);
+    fs.create_file("shared.css", "@theme { --color-brand: red; }\n");
+    fs.create_file(
+        "packages/app/biome.custom.json",
+        r#"{
+  "root": false,
+  "tailwind": { "stylesheet": "../../shared.css" }
+}"#,
+    );
+    fs.create_file("packages/app/index.js", "debugger;\n");
+    fs.append_to_working_directory("packages/app");
+
+    let result = run_cli_with_dyn_fs(
+        Box::new(fs.create_os()),
+        &mut console,
+        Args::from(["lint", "--config-path=biome.custom.json", "index.js"].as_slice()),
+    );
+
+    assert!(result.is_err(), "run_cli returned {result:?}");
+
+    assert_cli_snapshot(SnapshotPayload::new(
+        module_path!(),
+        "config_path_in_package_accepts_a_stylesheet_of_the_monorepo",
+        fs.create_mem(),
+        console,
+        result,
+    ));
+}

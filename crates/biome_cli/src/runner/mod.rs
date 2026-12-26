@@ -425,7 +425,9 @@ pub(crate) trait CommandRunner {
         // A separate project keeps the settings of this run away from the other
         // clients of a shared server. A configuration that extends the root needs
         // the project of that root.
-        let skip_root_search = cli_options.config_path.is_some() && !configuration.extends_root();
+        let skip_root_search = cli_options.use_server
+            && cli_options.config_path.is_some()
+            && !configuration.extends_root();
         let open_project_result = workspace.open_project(OpenProjectParams {
             path: fs.biome_path(project_dir),
             open_uninitialized: true,
