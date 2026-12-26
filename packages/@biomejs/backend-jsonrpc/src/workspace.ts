@@ -17443,6 +17443,12 @@ export interface BacktraceSymbol {
 }
 export interface OpenProjectParams {
 	/**
+	 * The configuration file that the client supplies instead of the one that
+	 * Biome discovers. Clients that supply different files get separate
+	 * projects for the same folder, so they don't replace each other's settings.
+	 */
+	configurationPath?: BiomePath;
+	/**
 	 * Whether the folder should be opened as a project, even if no
 	 * `biome.json` can be found.
 	 */

@@ -157,6 +157,9 @@ pub(crate) struct Session {
     /// Projects removed from the workspace folders but retained as context for open documents.
     detached_projects: HashSet<ProjectKey>,
 
+    /// The configuration files that the user chose for the projects.
+    project_configurations: HashMap<ProjectKey, BiomePath>,
+
     /// Documents opened in this session.
     documents: HashMap<Uri, Document, FxBuildHasher>,
 
@@ -324,6 +327,7 @@ impl Session {
             projects: Default::default(),
             vcs_watch_paths: Default::default(),
             detached_projects: Default::default(),
+            project_configurations: Default::default(),
             documents: Default::default(),
             diagnostics: Default::default(),
             extension_settings: config,
@@ -549,6 +553,7 @@ impl Session {
             .pin()
             .retain(|_, registered_key| *registered_key != project_key);
         self.vcs_watch_paths.pin().remove(&project_key);
+        self.project_configurations.pin().remove(&project_key);
         if !self.has_documents_for_project(project_key) {
             self.clear_project_configuration_status(project_key);
         }
@@ -620,11 +625,24 @@ impl Session {
         previous_project_key: ProjectKey,
         project_key: ProjectKey,
     ) -> Result<(), WorkspaceError> {
+        self.rebind_documents(previous_project_key, project_key, |uri| {
+            Self::filesystem_path(uri).is_none()
+        })
+    }
+
+    /// Reopens the documents of a project that `should_rebind` accepts in
+    /// another project.
+    fn rebind_documents(
+        &self,
+        previous_project_key: ProjectKey,
+        project_key: ProjectKey,
+        should_rebind: impl Fn(&Uri) -> bool,
+    ) -> Result<(), WorkspaceError> {
         let documents = self.documents.pin();
         let documents_to_rebind: Vec<_> = documents
             .iter()
             .filter(|(uri, document)| {
-                document.project_key == previous_project_key && Self::filesystem_path(uri).is_none()
+                document.project_key == previous_project_key && should_rebind(uri)
             })
             .map(|(uri, document)| (uri.clone(), document.clone()))
             .collect();
@@ -652,6 +670,23 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    /// Moves the open documents of a project whose folder now belongs to
+    /// another project, and closes it.
+    fn replace_project(
+        &self,
+        previous_project_key: ProjectKey,
+        project_key: ProjectKey,
+    ) -> Result<(), WorkspaceError> {
+        if self.is_project_registered(previous_project_key) {
+            return Ok(());
+        }
+        self.rebind_documents(previous_project_key, project_key, |_| true)?;
+        self.unregister_project(previous_project_key);
+        self.workspace().close_project(CloseProjectParams {
+            project_key: previous_project_key,
+        })
     }
 
     /// Retains a removed project until its open documents can use another project or close.
@@ -1595,6 +1630,14 @@ impl Session {
         let configuration_path = loaded_configuration
             .directory_path()
             .map(Utf8Path::to_path_buf);
+        let user_configuration = match &base_path {
+            ConfigurationPathHint::FromUser(_) | ConfigurationPathHint::FromUserExternal(_) => {
+                loaded_configuration
+                    .file_path()
+                    .map(|path| self.workspace().fs().biome_path(&normalize_path(path)))
+            }
+            _ => None,
+        };
 
         if configuration_path.is_none() && self.requires_configuration() {
             return ConfigurationStatus::Missing;
@@ -1672,12 +1715,19 @@ impl Session {
                 .unwrap_or_default(),
         };
 
-        let project_key = match self.project_for_path(&project_path) {
+        // A project of another configuration can't be reused, because other
+        // clients can share it.
+        let previous_project_key = self.project_for_path(&project_path);
+        let reusable_project_key = previous_project_key.filter(|project_key| {
+            self.project_configurations.pin().get(project_key) == user_configuration.as_ref()
+        });
+        let project_key = match reusable_project_key {
             Some(project_key) => project_key,
             None => {
                 let register_result = self.workspace().open_project(OpenProjectParams {
                     path: project_path.as_path().into(),
                     open_uninitialized: true,
+                    configuration_path: user_configuration.clone(),
                 });
                 let OpenProjectResult { project_key } = match register_result {
                     Ok(result) => result,
@@ -1690,6 +1740,12 @@ impl Session {
                 project_key
             }
         };
+
+        if let Some(user_configuration) = user_configuration {
+            self.project_configurations
+                .pin()
+                .insert(project_key, user_configuration);
+        }
 
         let scan_kind = self.scan_kind_for_configuration(&configuration);
 
@@ -1723,6 +1779,12 @@ impl Session {
 
         self.insert_and_scan_project(project_key, project_path.into(), scan_kind, force)
             .await;
+        if let Some(previous_project_key) = previous_project_key
+            && let Err(error) = self.replace_project(previous_project_key, project_key)
+        {
+            error!("Failed to replace the project: {error}");
+            self.client.log_message(MessageType::ERROR, &error).await;
+        }
 
         if let Err(WorkspaceError::PluginErrors(error)) = result {
             error!("Failed to load plugins: {error:?}");

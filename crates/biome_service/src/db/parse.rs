@@ -20,7 +20,7 @@ impl ParseDb for WorkspaceDb {
     /// source.
     ///
     /// The settings are the ones of the project whose root contains the path
-    /// of the text, or the project assigned to a virtual document, with the
+    /// of the text, or the project that a client chose for it, with the
     /// inline configuration of the client that published the text on top. A
     /// filesystem path outside every project gets the default settings.
     ///
@@ -34,6 +34,9 @@ impl ParseDb for WorkspaceDb {
         // the parse run again when the project of the path could change.
         let _ = ProjectsGeneration::try_get(self).map(|generation| generation.value(self));
         let is_virtual = path.is_virtual();
+        let client_settings = source
+            .configuration_index(self)
+            .and_then(|index| self.client_settings(index));
         let settings_context = if is_virtual {
             self.project_key_for_source(source)
                 .and_then(|project_key| self.get_project(&project_key))
@@ -45,7 +48,9 @@ impl ParseDb for WorkspaceDb {
                     )
                 })
         } else {
-            self.find_project_for_path(path.as_path())
+            client_settings
+                .and_then(|settings| settings.project_key)
+                .or_else(|| self.find_project_for_path(path.as_path()))
                 .and_then(|project_key| {
                     self.get_settings_context_for_path(project_key, path.as_path())
                 })
@@ -73,9 +78,8 @@ impl ParseDb for WorkspaceDb {
         } else {
             project_settings.as_ref()
         };
-        let inline_settings = source
-            .configuration_index(self)
-            .and_then(|index| self.inline_configuration(index))
+        let inline_settings = client_settings
+            .and_then(|settings| settings.inline_configuration.as_deref())
             .map(|configuration| {
                 let settings = project_settings.with_inline_configuration(configuration.clone());
                 if is_virtual {

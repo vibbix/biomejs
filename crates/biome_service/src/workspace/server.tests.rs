@@ -83,6 +83,7 @@ fn tsconfig_change_reresolves_existing_importers() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -204,6 +205,7 @@ fn scanned_lsp_workspace(
         .open_project(OpenProjectParams {
             path: BiomePath::new(project_path),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -272,6 +274,7 @@ fn assert_index_keeps_the_open_content(db_state: impl FnOnce(&LocalWorkspace) ->
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -360,6 +363,7 @@ fn lsp_workspace(files: &[(&str, &str)]) -> (LocalWorkspace, ProjectKey, Arc<Mem
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     (workspace, project_key, fs)
@@ -1173,6 +1177,7 @@ fn added_dependency_directory_reresolves_existing_importers() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -1288,6 +1293,7 @@ fn package_types_change_discovers_unrecorded_target() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -1384,6 +1390,7 @@ fn shared_manifest_refresh_preserves_project_settings_and_dependency_ownership()
         .open_project(OpenProjectParams {
             path: BiomePath::new("/first"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -1391,6 +1398,7 @@ fn shared_manifest_refresh_preserves_project_settings_and_dependency_ownership()
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -1503,17 +1511,21 @@ fn shared_manifest_refresh_preserves_project_settings_and_dependency_ownership()
 
 #[cfg(feature = "plugins")]
 #[test]
-fn close_project_removes_descendant_plugin_caches() {
+fn close_project_removes_its_plugin_caches() {
     let (workspace, project_key) =
         setup_workspace_and_open_project(MemoryFileSystem::default(), "/project");
+    let other_project = ProjectKey::new();
     let plugin_caches = workspace.server.plugin_caches.pin();
-    plugin_caches.insert(Utf8PathBuf::from("/project"), PluginCache::default());
     plugin_caches.insert(
-        Utf8PathBuf::from("/project/packages/nested"),
+        (project_key, Utf8PathBuf::from("/project")),
         PluginCache::default(),
     );
     plugin_caches.insert(
-        Utf8PathBuf::from("/project-sibling"),
+        (project_key, Utf8PathBuf::from("/project/packages/nested")),
+        PluginCache::default(),
+    );
+    plugin_caches.insert(
+        (other_project, Utf8PathBuf::from("/project")),
         PluginCache::default(),
     );
     drop(plugin_caches);
@@ -1523,9 +1535,9 @@ fn close_project_removes_descendant_plugin_caches() {
         .unwrap();
 
     let plugin_caches = workspace.server.plugin_caches.pin();
-    assert!(!plugin_caches.contains_key(Utf8Path::new("/project")));
-    assert!(!plugin_caches.contains_key(Utf8Path::new("/project/packages/nested")));
-    assert!(plugin_caches.contains_key(Utf8Path::new("/project-sibling")));
+    assert!(!plugin_caches.contains_key(&(project_key, "/project".into())));
+    assert!(!plugin_caches.contains_key(&(project_key, "/project/packages/nested".into())));
+    assert!(plugin_caches.contains_key(&(other_project, "/project".into())));
 }
 
 fn assert_settings_query_routes(db_state: fn(Arc<dyn FsWithResolverProxy>) -> DbState) {
@@ -1548,6 +1560,7 @@ fn assert_settings_query_routes(db_state: fn(Arc<dyn FsWithResolverProxy>) -> Db
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -2031,6 +2044,7 @@ fn parser_options_change_parses_open_documents_again() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     let allow_comments = |allow_comments: bool| {
@@ -2267,6 +2281,90 @@ fn inline_configuration_applies_to_the_parse_of_its_client() {
     );
 }
 
+/// Opens `/project` with the given configuration file.
+#[cfg(feature = "module_graph")]
+fn open_with_configuration(workspace: &LocalWorkspace, configuration_path: &str) -> ProjectKey {
+    workspace
+        .open_project(OpenProjectParams {
+            path: BiomePath::new("/project"),
+            open_uninitialized: true,
+            configuration_path: Some(BiomePath::new(configuration_path)),
+        })
+        .unwrap()
+        .project_key
+}
+
+/// Clients that supply different configuration files for a folder don't
+/// replace each other's settings.
+///
+/// Regression test for <https://github.com/biomejs/biome/issues/13864>
+#[cfg(feature = "module_graph")]
+#[test]
+fn clients_with_different_configuration_files_keep_their_settings() {
+    const PATH: &str = "/project/data.json";
+    const CONTENT: &str = "// comment\n{}";
+
+    let (workspace, default_project, _) = lsp_workspace(&[(PATH, CONTENT)]);
+    let custom_project = open_with_configuration(&workspace, "/project/custom.json");
+    assert_ne!(custom_project, default_project);
+    assert_eq!(
+        open_with_configuration(&workspace, "/project/custom.json"),
+        custom_project
+    );
+
+    update_configuration(&workspace, custom_project, json_allow_comments(true));
+    update_configuration(&workspace, default_project, json_allow_comments(false));
+    let (custom, default) = (client(&workspace, 1), client(&workspace, 2));
+    open_in(&custom, custom_project, PATH, CONTENT);
+    open_in(&default, default_project, PATH, CONTENT);
+
+    let has_errors = |client: &WorkspaceServerWithDb| {
+        !client
+            .db_get_parse_diagnostics(Utf8Path::new(PATH))
+            .is_empty()
+    };
+    assert!(!has_errors(&custom));
+    assert!(has_errors(&default));
+}
+
+/// Without a client, the configuration that Biome discovers applies,
+/// regardless of the order in which the projects were opened.
+#[cfg(feature = "module_graph")]
+#[test]
+fn paths_belong_to_the_project_without_a_supplied_configuration() {
+    let (workspace, default_project, _) = lsp_workspace(&[]);
+    for index in 0..100 {
+        open_with_configuration(&workspace, &format!("/project/{index}.json"));
+    }
+
+    assert_eq!(
+        workspace
+            .get_db()
+            .find_project_for_path(Utf8Path::new("/project/index.js")),
+        Some(default_project)
+    );
+}
+
+/// Closing a project keeps the indexed files of its folder while another
+/// project of the same folder is open.
+#[cfg(feature = "module_graph")]
+#[test]
+fn closing_a_project_keeps_the_files_of_the_other_project_of_its_folder() {
+    const PATH: &str = "/project/index.js";
+
+    let (workspace, default_project, _) = lsp_workspace(&[(PATH, "import './dep.js';")]);
+    let custom_project = open_with_configuration(&workspace, "/project/custom.json");
+    scan_without_watching(&workspace, custom_project);
+    assert!(imports_of(&workspace, PATH).is_some());
+
+    for (project_key, is_indexed) in [(default_project, true), (custom_project, false)] {
+        workspace
+            .close_project(CloseProjectParams { project_key })
+            .unwrap();
+        assert_eq!(imports_of(&workspace, PATH).is_some(), is_indexed);
+    }
+}
+
 /// A node cache is kept only for the documents opened with
 /// `persist_node_cache`, across their changes, until the document or its
 /// project is closed.
@@ -2346,6 +2444,7 @@ fn close_file_and_close_project_evict_cached_parsed_sources() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/other"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -2765,6 +2864,7 @@ fn change_file_resumes_module_update_after_cancellation() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
 
@@ -2896,6 +2996,7 @@ fn lsp_workspace_with_project(
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -3359,6 +3460,7 @@ fn vcs_ignore_refresh_keeps_concurrent_settings_updates() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     let update_settings = |formatter_enabled: bool| {
@@ -3446,6 +3548,7 @@ fn scanner_epoch_queues_setters_without_cancelling_scan() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -3570,6 +3673,7 @@ fn incremental_index_retries_pending_write() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -3679,6 +3783,7 @@ fn retrying_workspace_does_not_retry_project_scan() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
     workspace
@@ -6979,6 +7084,7 @@ fn virtual_documents_keep_client_project_contexts() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;
@@ -7076,6 +7182,7 @@ fn assert_virtual_document_rebinds_after_its_project_closes(
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap()
         .project_key;

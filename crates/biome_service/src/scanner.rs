@@ -1189,11 +1189,20 @@ impl Scanner {
     /// watching it.
     ///
     /// This does _not_ take care of unloading the documents inside the folder.
-    pub fn unload_project(&self, project_key: ProjectKey, project_path: Utf8PathBuf) {
+    ///
+    /// Set `keep_folder` when another open project has the same folder.
+    pub fn unload_project(
+        &self,
+        project_key: ProjectKey,
+        project_path: &Utf8Path,
+        keep_folder: bool,
+    ) {
         self.projects.pin().remove(&project_key);
         self.scan_trackers.pin().remove(&project_key);
-        let vcs_folders = self.release_vcs_watch_folders(project_key, &project_path);
-        self.unload_folder(project_path);
+        let vcs_folders = self.release_vcs_watch_folders(project_key, project_path);
+        if !keep_folder {
+            self.unload_folder(project_path.to_path_buf());
+        }
         self.remove_exact_watch_aliases(&vcs_folders);
     }
 

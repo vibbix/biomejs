@@ -58,6 +58,9 @@ pub struct ProjectInput {
     /// Optional nested settings, usually populated in monorepo
     /// projects.
     pub(crate) nested_settings: BTreeMap<NestedPath, SettingsIdentity>,
+
+    /// See [`crate::workspace::OpenProjectParams::configuration_path`].
+    pub(crate) configuration_path: Option<Utf8PathBuf>,
 }
 
 #[salsa::db]

@@ -9,7 +9,11 @@ fn missing_plugin_cache_reports_configured_plugins() {
     let workspace = workspace.as_workspace();
 
     let plugins = workspace
-        .get_analyzer_plugins_for_project(Utf8Path::new("/project"), &Plugins::default())
+        .get_analyzer_plugins_for_project(
+            ProjectKey::new(),
+            Utf8Path::new("/project"),
+            &Plugins::default(),
+        )
         .unwrap();
     assert!(plugins.is_empty());
 
@@ -17,7 +21,7 @@ fn missing_plugin_cache_reports_configured_plugins() {
         "/project/plugin.grit".to_string(),
     )]);
     let diagnostics = workspace
-        .get_analyzer_plugins_for_project(Utf8Path::new("/project"), &plugins)
+        .get_analyzer_plugins_for_project(ProjectKey::new(), Utf8Path::new("/project"), &plugins)
         .unwrap_err();
 
     assert_eq!(diagnostics.len(), 1);

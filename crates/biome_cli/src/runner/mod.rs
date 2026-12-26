@@ -114,7 +114,7 @@ use crate::{CliDiagnostic, CliSession, setup_cli_subscriber};
 use biome_configuration::Configuration;
 use biome_console::{Console, ConsoleExt, markup};
 use biome_diagnostics::PrintDiagnostic;
-use biome_fs::{BiomePath, FileSystem};
+use biome_fs::{BiomePath, FileSystem, normalize_path};
 use biome_resolver::FsWithResolverProxy;
 use biome_service::configuration::{LoadedLocation, ProjectScanComputer, load_configuration};
 use biome_service::diagnostics::ConfigurationOutsideProject;
@@ -426,6 +426,11 @@ pub(crate) trait CommandRunner {
         let open_project_result = workspace.open_project(OpenProjectParams {
             path: fs.biome_path(project_dir),
             open_uninitialized: true,
+            configuration_path: cli_options
+                .config_path
+                .as_ref()
+                .and(config_file_path.as_ref())
+                .map(|path| fs.biome_path(&normalize_path(path))),
         })?;
 
         let stdin = execution.get_stdin_file_path().map(Utf8PathBuf::from);

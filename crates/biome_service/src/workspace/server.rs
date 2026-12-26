@@ -5,7 +5,7 @@ use super::{
 };
 use crate::Watcher;
 use crate::configuration::{LoadedConfiguration, ProjectScanComputer, read_config};
-use crate::db::{DbReadGuard, DbState, ViewId, WorkspaceDb};
+use crate::db::{ClientSettings, DbReadGuard, DbState, ViewId, WorkspaceDb};
 use crate::diagnostics::{
     FileTooLarge, NoIgnoreFileFound, TailwindStylesheetIgnored, TailwindStylesheetNotFound,
     TailwindStylesheetOutsideProject, VcsDiagnostic,
@@ -134,7 +134,7 @@ pub struct WorkspaceServer {
 
     /// Keeps all loaded plugins in memory, per project.
     #[cfg(feature = "plugins")]
-    plugin_caches: Arc<HashMap<Utf8PathBuf, PluginCache>>,
+    plugin_caches: Arc<HashMap<(ProjectKey, Utf8PathBuf), PluginCache>>,
 
     /// Stores the document (text content + version number) associated with a URL
     documents: HashMap<Utf8PathBuf, Document, FxBuildHasher>,
@@ -1174,6 +1174,7 @@ impl WorkspaceServerWithDb<'_> {
         self.scanner_test_state.enter_file_commit(reason);
 
         let file_source_index = self.db_state.insert_file_source(source);
+        let client_settings = self.client_settings(project_key, view, inline_config.clone());
         let mut parsed_source = None;
         let syntax = match text {
             Err(error) => Some(Err(error)),
@@ -1193,7 +1194,7 @@ impl WorkspaceServerWithDb<'_> {
                         view,
                         text,
                         file_source_index,
-                        inline_config.clone(),
+                        client_settings,
                     )
                 } else {
                     Some(self.db_state.update_file_view(
@@ -1201,7 +1202,7 @@ impl WorkspaceServerWithDb<'_> {
                         view,
                         text,
                         file_source_index,
-                        inline_config.clone(),
+                        client_settings,
                     ))
                 };
                 Some(Ok(()))
@@ -1677,6 +1678,7 @@ impl WorkspaceServerWithDb<'_> {
             feature = "plugins" => {
                 if rule_categories.contains(biome_analyze::RuleCategory::Lint) {
                     self.get_analyzer_plugins_for_project(
+                        project_key,
                         settings.source_path().unwrap_or_default().as_path(),
                         &settings.get_plugins_for_path(path.as_path()),
                     )
@@ -2097,6 +2099,7 @@ impl WorkspaceServerWithDb<'_> {
                 feature = "plugins" => {
                     if categories.is_lint() {
                         self.get_analyzer_plugins_for_project(
+                            project_key,
                             settings.source_path().unwrap_or_default().as_path(),
                             &settings.get_plugins_for_path(path.as_path()),
                         )
@@ -2217,10 +2220,15 @@ impl WorkspaceServerWithDb<'_> {
     #[cfg(feature = "plugins")]
     fn get_analyzer_plugins_for_project(
         &self,
+        project_key: ProjectKey,
         path: &Utf8Path,
         plugins: &Plugins,
     ) -> Result<biome_analyze::AnalyzerPluginVec, Vec<PluginDiagnostic>> {
-        match self.plugin_caches.pin().get(path) {
+        match self
+            .plugin_caches
+            .pin()
+            .get(&(project_key, path.to_path_buf()))
+        {
             Some(cache) => cache.get_analyzer_plugins(plugins),
             None => PluginCache::default().get_analyzer_plugins(plugins),
         }
@@ -3248,8 +3256,34 @@ impl WorkspaceServerWithDb<'_> {
         project_db.path_belongs_only_to_project_with_path(path, project_path)
     }
 
-    fn insert_project(&self, path: Utf8PathBuf) -> ProjectKey {
-        self.db_state.insert_project(path)
+    /// Returns the settings to publish with `view`, a text of the project with
+    /// the given key.
+    fn client_settings(
+        &self,
+        project_key: ProjectKey,
+        view: ViewId,
+        inline_configuration: Option<Box<Configuration>>,
+    ) -> Option<ClientSettings> {
+        // The clients share the disk view, so none of them chooses its project.
+        let project_key = matches!(view, ViewId::Editor(_))
+            .then(|| self.db_state.fork())
+            .and_then(|db| {
+                db.get_project(&project_key)
+                    .is_some_and(|project| project.configuration_path(&*db).is_some())
+                    .then_some(project_key)
+            });
+        (inline_configuration.is_some() || project_key.is_some()).then_some(ClientSettings {
+            inline_configuration,
+            project_key,
+        })
+    }
+
+    fn insert_project(
+        &self,
+        path: Utf8PathBuf,
+        configuration_path: Option<Utf8PathBuf>,
+    ) -> ProjectKey {
+        self.db_state.insert_project(path, configuration_path)
     }
 
     fn remove_project(&self, project_key: ProjectKey) {
@@ -3570,7 +3604,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         };
 
         let mut project_clients = self.project_clients.lock();
-        let project_key = self.insert_project(path);
+        let project_key = self.insert_project(path, params.configuration_path.map(Into::into));
         project_clients
             .entry(project_key)
             .or_default()
@@ -3823,7 +3857,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             }
             self.plugin_caches
                 .pin()
-                .insert(plugin_base_path, plugin_cache);
+                .insert((project_key, plugin_base_path), plugin_cache);
             diagnostics.extend(
                 plugin_diagnostics
                     .into_iter()
@@ -3896,8 +3930,26 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         }
 
         self.remove_project(params.project_key);
+        #[cfg(feature = "plugins")]
+        self.plugin_caches
+            .pin()
+            .retain(|(project_key, _), _| *project_key != params.project_key);
+
+        // Another client can have the same folder open with another
+        // configuration, and the projects share the files of the folder.
+        let is_folder_in_use = {
+            let db = self.db_state.fork();
+            let mut is_in_use = false;
+            db.for_each_project(&mut |project| {
+                is_in_use |= *project.path(&*db) == *project_path;
+            });
+            is_in_use
+        };
         self.scanner
-            .unload_project(params.project_key, project_path.clone().to_path_buf());
+            .unload_project(params.project_key, &project_path, is_folder_in_use);
+        if is_folder_in_use {
+            return Ok(());
+        }
 
         // Unload all the documents within the project folder.
         let documents = self.documents.pin();
@@ -3910,12 +3962,6 @@ impl Workspace for WorkspaceServerWithDb<'_> {
 
         self.db_unload_path(&project_path);
         self.project_layout.unload_folder(&project_path);
-        #[cfg(feature = "plugins")]
-        {
-            self.plugin_caches
-                .pin()
-                .retain(|path, _| !path.starts_with(&project_path));
-        }
         Ok(())
     }
 
@@ -4274,7 +4320,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             view,
             content.clone(),
             file_source_index,
-            inline_config.clone(),
+            self.client_settings(project_key, view, inline_config.clone()),
         );
         let virtual_source = if is_virtual {
             self.db_state
@@ -4616,6 +4662,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
                 feature = "plugins" => {
                     if categories.is_lint() {
                         self.get_analyzer_plugins_for_project(
+                            project_key,
                             settings.source_path().unwrap_or_default().as_path(),
                             &settings.get_plugins_for_path(path.as_path()),
                         )
@@ -4754,6 +4801,7 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             feature = "plugins" => {
                 if categories.contains(biome_analyze::RuleCategory::Lint) {
                     self.get_analyzer_plugins_for_project(
+                        project_key,
                         settings
                             .as_ref()
                             .source_path()

@@ -29,10 +29,9 @@ pub struct Source {
     #[returns(copy)]
     pub file_source_index: usize,
 
-    /// The index of the inline configuration of the client that published the
-    /// text, if the client has one. The configuration applies on top of the
-    /// settings of the file, and the index refers to the table of
-    /// configurations of the database.
+    /// The index of the settings that the client that published the text chose
+    /// for it, if any. The index refers to the table of client settings of the
+    /// database.
     #[default]
     #[returns(copy)]
     pub configuration_index: Option<usize>,

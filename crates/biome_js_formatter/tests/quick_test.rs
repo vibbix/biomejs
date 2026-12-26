@@ -27,6 +27,7 @@ const c = [
         .open_project(OpenProjectParams {
             path: BiomePath::new(""),
             open_uninitialized: true,
+            configuration_path: None,
         })
         .unwrap();
 

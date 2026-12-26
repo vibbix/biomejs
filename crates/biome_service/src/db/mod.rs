@@ -240,9 +240,8 @@ pub struct WorkspaceDb {
     fs: Arc<dyn FsWithResolverProxy>,
     /// It stores the file sources across projects.
     file_sources: Arc<boxcar::Vec<DocumentFileSource>>,
-    /// The inline configurations that clients apply on top of the settings of
-    /// the texts they publish.
-    inline_configurations: Arc<boxcar::Vec<Configuration>>,
+    /// The settings that clients choose for the texts they publish.
+    client_settings: Arc<boxcar::Vec<ClientSettings>>,
     /// The project context assigned to each virtual-document source.
     source_projects: Arc<HashMap<Source, ProjectKey>>,
     /// A map of projects loaded in the workspace.
@@ -250,6 +249,15 @@ pub struct WorkspaceDb {
     settings_queries: Arc<SettingsQueryCache>,
     // NOTE: this must stay last as per salsa restrictions.
     storage: Storage<Self>,
+}
+
+/// The settings that a client chooses for a text it publishes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClientSettings {
+    /// Applies on top of the settings of the project.
+    pub(crate) inline_configuration: Option<Box<Configuration>>,
+    /// The project to use instead of the one that contains the path.
+    pub(crate) project_key: Option<ProjectKey>,
 }
 
 /// Handles to the collections that a [WorkspaceDb] shares with all its
@@ -274,7 +282,7 @@ pub struct WorkspaceDbData {
     #[cfg(feature = "module_graph")]
     resolver_paths: ResolverPaths,
     file_sources: Arc<boxcar::Vec<DocumentFileSource>>,
-    inline_configurations: Arc<boxcar::Vec<Configuration>>,
+    client_settings: Arc<boxcar::Vec<ClientSettings>>,
     source_projects: Arc<HashMap<Source, ProjectKey>>,
     projects: Arc<HashMap<ProjectKey, ProjectInput>>,
 }
@@ -294,16 +302,13 @@ impl WorkspaceDbData {
             )
     }
 
-    /// Inserts an inline configuration so that it can be retrieved by index
-    /// later, and returns its index.
-    pub(crate) fn insert_inline_configuration(&self, configuration: Configuration) -> usize {
-        self.inline_configurations
+    /// Inserts the settings of a client so that they can be retrieved by index
+    /// later, and returns their index.
+    pub(crate) fn insert_client_settings(&self, settings: ClientSettings) -> usize {
+        self.client_settings
             .iter()
-            .find(|(_, inserted)| **inserted == configuration)
-            .map_or_else(
-                || self.inline_configurations.push(configuration),
-                |(index, _)| index,
-            )
+            .find(|(_, inserted)| **inserted == settings)
+            .map_or_else(|| self.client_settings.push(settings), |(index, _)| index)
     }
 
     pub(crate) fn project_key_for_source(&self, source: Source) -> Option<ProjectKey> {
@@ -518,7 +523,7 @@ impl WorkspaceDb {
             resolver_paths: ResolverPaths::default(),
             fs,
             file_sources: Arc::default(),
-            inline_configurations: Arc::default(),
+            client_settings: Arc::default(),
             source_projects: Arc::default(),
             projects: Arc::default(),
             settings_queries,
@@ -532,6 +537,7 @@ impl WorkspaceDb {
             Utf8PathBuf::new(),
             Arc::new(Settings::default()).into(),
             Default::default(),
+            None,
         );
         DefaultProject::new(&db, default_project);
         ProjectsGeneration::new(&db, 0);
@@ -620,7 +626,7 @@ impl WorkspaceDb {
             #[cfg(feature = "module_graph")]
             resolver_paths: self.resolver_paths.clone(),
             file_sources: self.file_sources.clone(),
-            inline_configurations: self.inline_configurations.clone(),
+            client_settings: self.client_settings.clone(),
             source_projects: self.source_projects.clone(),
             projects: self.projects.clone(),
         }
@@ -635,9 +641,9 @@ impl WorkspaceDb {
     }
 
     /// Returns a previously inserted inline configuration by index. See
-    /// [WorkspaceDbData::insert_inline_configuration].
-    pub(crate) fn inline_configuration(&self, index: usize) -> Option<&Configuration> {
-        self.inline_configurations.get(index)
+    /// [WorkspaceDbData::insert_client_settings].
+    pub(crate) fn client_settings(&self, index: usize) -> Option<&ClientSettings> {
+        self.client_settings.get(index)
     }
 
     pub(crate) fn project_key_for_source(&self, source: Source) -> Option<ProjectKey> {
@@ -691,8 +697,12 @@ impl WorkspaceDb {
         configuration: Option<Configuration>,
     ) -> Source {
         let file_source_index = self.insert_source(file_source);
-        let configuration_index = configuration
-            .map(|configuration| self.data().insert_inline_configuration(configuration));
+        let configuration_index = configuration.map(|configuration| {
+            self.data().insert_client_settings(ClientSettings {
+                inline_configuration: Some(Box::new(configuration)),
+                project_key: None,
+            })
+        });
         self.update_or_insert_view(
             path,
             ViewId::Disk,
@@ -1268,6 +1278,7 @@ impl WorkspaceDb {
                         project.path(db).to_path_buf(),
                         project.root_settings(db),
                         nested_settings,
+                        project.configuration_path(db).clone(),
                     )
                 });
             }
@@ -1298,6 +1309,7 @@ impl WorkspaceDb {
                         project.path(db).to_path_buf(),
                         root_settings.clone(),
                         project.nested_settings(db).clone(),
+                        project.configuration_path(db).clone(),
                     )
                 });
             }
@@ -1310,17 +1322,29 @@ impl WorkspaceDb {
         }
     }
 
-    /// Inserts a new project with the given root path.
+    #[cfg(test)]
+    pub fn insert_project(&mut self, path: Utf8PathBuf) -> ProjectKey {
+        self.insert_project_with_configuration(path, None)
+    }
+
+    /// Inserts a new project with the given root path, whose settings come from
+    /// `configuration_path` if a client supplied one.
     ///
     /// Returns the key of the newly inserted project, or returns an existing
-    /// project key if a project with the given path already existed.
+    /// project key if a project with the same paths already existed.
     #[instrument(skip(self, path), fields(path))]
-    pub fn insert_project(&mut self, path: Utf8PathBuf) -> ProjectKey {
+    pub fn insert_project_with_configuration(
+        &mut self,
+        path: Utf8PathBuf,
+        configuration_path: Option<Utf8PathBuf>,
+    ) -> ProjectKey {
         debug!("Insert workspace folder {}", path.as_str());
 
         let data = self.projects.pin();
         for (key, project_data) in data.iter() {
-            if project_data.path(self) == path.as_path() {
+            if project_data.path(self) == path.as_path()
+                && *project_data.configuration_path(self) == configuration_path
+            {
                 return *key;
             }
         }
@@ -1334,6 +1358,7 @@ impl WorkspaceDb {
                 path,
                 Arc::new(Settings::default()).into(),
                 Default::default(),
+                configuration_path,
             ),
         );
         key
@@ -1447,6 +1472,7 @@ impl WorkspaceDb {
                         project.path(db).to_path_buf(),
                         update_root_settings(project.root_settings(db)),
                         project.nested_settings(db).clone(),
+                        project.configuration_path(db).clone(),
                     )
                 })
                 .ok_or_else(WorkspaceError::no_project)?;
@@ -1479,7 +1505,7 @@ pub struct SharedWorkspaceDb {
     /// The filesystem adapter shared by operation-local database forks.
     fs: Arc<dyn FsWithResolverProxy>,
     file_sources: Arc<boxcar::Vec<DocumentFileSource>>,
-    inline_configurations: Arc<boxcar::Vec<Configuration>>,
+    client_settings: Arc<boxcar::Vec<ClientSettings>>,
     source_projects: Arc<HashMap<Source, ProjectKey>>,
     projects: Arc<HashMap<ProjectKey, ProjectInput>>,
     settings_queries: Arc<SettingsQueryCache>,
@@ -1508,7 +1534,7 @@ impl SharedWorkspaceDb {
             resolver_paths,
             fs,
             file_sources,
-            inline_configurations,
+            client_settings,
             source_projects,
             storage,
             projects,
@@ -1524,7 +1550,7 @@ impl SharedWorkspaceDb {
             resolver_paths,
             fs,
             file_sources,
-            inline_configurations,
+            client_settings,
             source_projects,
             projects,
             settings_queries,
@@ -1542,7 +1568,7 @@ impl SharedWorkspaceDb {
             #[cfg(feature = "module_graph")]
             resolver_paths: self.resolver_paths.clone(),
             file_sources: self.file_sources.clone(),
-            inline_configurations: self.inline_configurations.clone(),
+            client_settings: self.client_settings.clone(),
             source_projects: self.source_projects.clone(),
             projects: self.projects.clone(),
         }
@@ -1554,7 +1580,7 @@ impl SharedWorkspaceDb {
             retained_files: self.retained_files.clone(),
             node_caches: self.node_caches.clone(),
             file_sources: self.file_sources.clone(),
-            inline_configurations: self.inline_configurations.clone(),
+            client_settings: self.client_settings.clone(),
             source_projects: self.source_projects.clone(),
             #[cfg(feature = "module_graph")]
             modules: self.modules.clone(),
@@ -1603,7 +1629,14 @@ impl ProjectDb for WorkspaceDb {
             .pin()
             .iter()
             .filter(|(_, project_data)| path.starts_with(project_data.path(self)))
-            .max_by_key(|(_, project_data)| project_data.path(self).components().count())
+            // Projects can share a folder. Without a client to choose one, the
+            // configuration that Biome discovers applies.
+            .max_by_key(|(_, project_data)| {
+                (
+                    project_data.path(self).components().count(),
+                    project_data.configuration_path(self).is_none(),
+                )
+            })
             .map(|(key, _)| *key)
     }
 
@@ -2784,6 +2817,7 @@ mod tests {
                             project.path(db).to_path_buf(),
                             project.root_settings(db),
                             nested_settings,
+                            project.configuration_path(db).clone(),
                         )
                     })
                     .unwrap();
@@ -2825,6 +2859,7 @@ mod tests {
                             project.path(db).to_path_buf(),
                             Arc::new(Settings::default()).into(),
                             project.nested_settings(db).clone(),
+                            project.configuration_path(db).clone(),
                         )
                     })
                 })

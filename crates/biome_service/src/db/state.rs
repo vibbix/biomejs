@@ -168,8 +168,8 @@
 //! while the current thread holds a [`DbReadGuard`].
 
 use super::{
-    ParsedSourceUpdateMode, ProjectUpdateMode, SharedWorkspaceDb, ViewId, WorkspaceDb,
-    WorkspaceDbData,
+    ClientSettings, ParsedSourceUpdateMode, ProjectUpdateMode, SharedWorkspaceDb, ViewId,
+    WorkspaceDb, WorkspaceDbData,
 };
 use crate::WorkspaceError;
 #[cfg(feature = "module_graph")]
@@ -177,7 +177,6 @@ use crate::module_graph::{ModuleInfo, ModuleInfoKind};
 use crate::projects::ProjectKey;
 use crate::settings::{GitIgnoreMatcher, Settings};
 use crate::workspace::ClientId;
-use biome_configuration::Configuration;
 use biome_db::Source;
 use biome_fs::BiomePath;
 use biome_languages::DocumentFileSource;
@@ -840,16 +839,22 @@ impl DbState {
     }
 
     /// Inserts project
-    pub fn insert_project(&self, path: Utf8PathBuf) -> ProjectKey {
+    pub fn insert_project(
+        &self,
+        path: Utf8PathBuf,
+        configuration_path: Option<Utf8PathBuf>,
+    ) -> ProjectKey {
         match &self.storage {
             DbStorage::Shared(shared_db) => {
-                let project_key = shared_db.fork().insert_project(path);
+                let project_key = shared_db
+                    .fork()
+                    .insert_project_with_configuration(path, configuration_path);
                 self.record_projects_replaced();
                 project_key
             }
             DbStorage::Owned(db) => db.with_setter(|db| {
                 let projects = db.projects.pin().len();
-                let project_key = db.insert_project(path);
+                let project_key = db.insert_project_with_configuration(path, configuration_path);
                 if db.projects.pin().len() != projects {
                     db.invalidate_projects();
                 }
@@ -983,12 +988,10 @@ impl DbState {
         view: ViewId,
         text: Arc<str>,
         file_source_index: usize,
-        inline_configuration: Option<Box<Configuration>>,
+        client_settings: Option<ClientSettings>,
     ) -> Source {
-        let configuration_index = inline_configuration.map(|configuration| {
-            self.shared_data()
-                .insert_inline_configuration(*configuration)
-        });
+        let configuration_index =
+            client_settings.map(|settings| self.shared_data().insert_client_settings(settings));
         self.publish_file_view(path, view, text, file_source_index, configuration_index)
     }
 
@@ -1004,12 +1007,10 @@ impl DbState {
         view: ViewId,
         text: Arc<str>,
         file_source_index: usize,
-        inline_configuration: Option<Box<Configuration>>,
+        client_settings: Option<ClientSettings>,
     ) -> Option<Source> {
-        let configuration_index = inline_configuration.map(|configuration| {
-            self.shared_data()
-                .insert_inline_configuration(*configuration)
-        });
+        let configuration_index =
+            client_settings.map(|settings| self.shared_data().insert_client_settings(settings));
         if let DbStorage::Shared(shared_db) = &self.storage
             && let Some(changes) = &self.scanner_changes
             && shared_db.fork().view_update_needs_setters(
@@ -1666,7 +1667,7 @@ mod tests {
         use biome_parser::db::SourceExt;
 
         let state = DbState::lsp(test_fs());
-        let project_key = state.insert_project(Utf8PathBuf::from("/project"));
+        let project_key = state.insert_project(Utf8PathBuf::from("/project"), None);
         let source = state.update_file_view(
             Utf8Path::new("/project/data.json"),
             ViewId::Disk,
@@ -1692,7 +1693,7 @@ mod tests {
     fn shared_storage_project_lifecycle_replaces_inputs_without_waiting_for_reads() {
         let state = Arc::new(DbState::new(test_fs()));
         let path = Utf8PathBuf::from("project");
-        let project_key = state.insert_project(path.clone());
+        let project_key = state.insert_project(path.clone(), None);
         let retained_db = state.fork();
         let project = retained_db.get_project(&project_key).unwrap();
         assert_eq!(project.path(&*retained_db), path.as_path());
@@ -1739,7 +1740,7 @@ mod tests {
     #[test]
     fn storing_no_git_ignore_changes_keeps_root_settings() {
         let state = DbState::lsp(test_fs());
-        let project_key = state.insert_project(Utf8PathBuf::from("/project"));
+        let project_key = state.insert_project(Utf8PathBuf::from("/project"), None);
         state.insert_root_settings(project_key, git_settings());
         let read = || {
             let db = state.fork();
@@ -1768,7 +1769,7 @@ mod tests {
     #[test]
     fn clearing_a_scope_replaces_git_ignores_queued_in_the_same_scan() {
         let state = DbState::lsp(test_fs());
-        let project_key = state.insert_project(Utf8PathBuf::from("/project"));
+        let project_key = state.insert_project(Utf8PathBuf::from("/project"), None);
         let mut settings = git_settings();
         settings.vcs_settings.ignore_matches = Some(VcsIgnoredPatterns::Git {
             root: VcsIgnoredPatterns::git_ignore(&BiomePath::new("/project"), &[]).unwrap(),
@@ -1801,7 +1802,7 @@ mod tests {
     fn owned_storage_project_lifecycle_preserves_input_identity() {
         let state = DbState::lsp(test_fs());
         let path = Utf8PathBuf::from("project");
-        let project_key = state.insert_project(path.clone());
+        let project_key = state.insert_project(path.clone(), None);
         let project = {
             let db = state.fork();
             let project = db.get_project(&project_key).unwrap();

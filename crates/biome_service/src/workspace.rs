@@ -1569,6 +1569,12 @@ pub struct OpenProjectParams {
     /// Whether the folder should be opened as a project, even if no
     /// `biome.json` can be found.
     pub open_uninitialized: bool,
+
+    /// The configuration file that the client supplies instead of the one that
+    /// Biome discovers. Clients that supply different files get separate
+    /// projects for the same folder, so they don't replace each other's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_path: Option<BiomePath>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

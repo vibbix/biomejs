@@ -219,6 +219,7 @@ async fn document_lifecycle() -> Result<()> {
             OpenProjectParams {
                 path: BiomePath::new(""),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -280,6 +281,7 @@ async fn lifecycle_with_multiple_connections() -> Result<()> {
                 OpenProjectParams {
                     path: BiomePath::new(""),
                     open_uninitialized: true,
+                    configuration_path: None,
                 },
             )
             .await?
@@ -328,6 +330,7 @@ async fn lifecycle_with_multiple_connections() -> Result<()> {
                 OpenProjectParams {
                     path: BiomePath::new(""),
                     open_uninitialized: true,
+                    configuration_path: None,
                 },
             )
             .await?
@@ -5105,6 +5108,7 @@ isSpreadAssignment;
             OpenProjectParams {
                 path: BiomePath::new(""),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -6100,6 +6104,7 @@ export function bar() {
             OpenProjectParams {
                 path: fs.working_directory.clone().into(),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -6308,6 +6313,7 @@ async fn watcher_updates_tailwind_stylesheet() -> Result<()> {
             OpenProjectParams {
                 path: fs.working_directory.clone().into(),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -6531,6 +6537,7 @@ export function bar() {
             OpenProjectParams {
                 path: fs.working_directory.clone().into(),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -6717,6 +6724,7 @@ async fn should_open_and_update_nested_files() -> Result<()> {
             OpenProjectParams {
                 path: fs.working_directory.clone().into(),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -6990,6 +6998,7 @@ async fn scan_project_describes_nested_root_configuration() -> Result<()> {
             OpenProjectParams {
                 path: fs.working_directory.clone().into(),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -8345,6 +8354,7 @@ async fn change_document_inverted_range_does_not_panic() -> Result<()> {
             OpenProjectParams {
                 path: BiomePath::new(""),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -8983,6 +8993,7 @@ async fn connections_keep_their_own_content() -> Result<()> {
             OpenProjectParams {
                 path: BiomePath::new(""),
                 open_uninitialized: true,
+                configuration_path: None,
             },
         )
         .await?
@@ -9030,6 +9041,153 @@ async fn connections_keep_their_own_content() -> Result<()> {
     other.shutdown().await?;
     editor_reader.abort();
     other_reader.abort();
+
+    Ok(())
+}
+
+/// Initializes an editor whose workspace folder is `project`.
+#[expect(deprecated)]
+async fn initialize_in_project(server: &mut Server) -> Result<()> {
+    let _result: InitializeResult = server
+        .request(
+            "initialize",
+            "_init",
+            InitializeParams {
+                process_id: None,
+                root_path: None,
+                root_uri: None,
+                initialization_options: None,
+                capabilities: ClientCapabilities::default(),
+                trace: None,
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    name: "project".to_string(),
+                    uri: uri!("project"),
+                }]),
+                client_info: None,
+                locale: None,
+                work_done_progress_params: Default::default(),
+            },
+        )
+        .await?
+        .context("initialize returned None")?;
+    server.initialized().await
+}
+
+/// Returns whether formatting `project/document.js` changes it.
+async fn formats_project_document(server: &mut Server, id: &'static str) -> Result<bool> {
+    let edits: Option<Vec<TextEdit>> = server
+        .request(
+            "textDocument/formatting",
+            id,
+            DocumentFormattingParams {
+                text_document: TextDocumentIdentifier {
+                    uri: uri!("project/document.js"),
+                },
+                options: FormattingOptions {
+                    tab_size: 4,
+                    insert_spaces: false,
+                    properties: HashMap::default(),
+                    trim_trailing_whitespace: None,
+                    insert_final_newline: None,
+                    trim_final_newlines: None,
+                },
+                work_done_progress_params: WorkDoneProgressParams {
+                    work_done_token: None,
+                },
+            },
+        )
+        .await?
+        .context("formatting returned None")?;
+    Ok(edits.is_some_and(|edits| !edits.is_empty()))
+}
+
+/// Creates a project whose `biome.json` formats files, and whose `custom.json`
+/// doesn't.
+fn project_with_custom_configuration() -> MemoryFileSystem {
+    let fs = MemoryFileSystem::default();
+    fs.insert(to_utf8_file_path_buf(uri!("project/biome.json")), "{}");
+    fs.insert(
+        to_utf8_file_path_buf(uri!("project/custom.json")),
+        r#"{ "formatter": { "enabled": false } }"#,
+    );
+    fs
+}
+
+/// Regression test for <https://github.com/biomejs/biome/issues/13864>
+#[tokio::test]
+async fn editors_keep_their_own_configuration_path() -> Result<()> {
+    let factory = ServerFactory::new_with_fs(Arc::new(project_with_custom_configuration()));
+
+    let (custom_service, custom_client) = factory.create().into_inner();
+    let (stream, sink) = custom_client.split();
+    let mut custom_server = Server::new(custom_service);
+    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
+    let custom_reader = tokio::spawn(client_handler(stream, sink, sender));
+    initialize_in_project(&mut custom_server).await?;
+    custom_server
+        .load_configuration_with_settings(WorkspaceSettings {
+            configuration_path: Some("custom.json".to_string()),
+            ..Default::default()
+        })
+        .await?;
+
+    let (default_service, default_client) = factory.create().into_inner();
+    let (stream, sink) = default_client.split();
+    let mut default_server = Server::new(default_service);
+    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
+    let default_reader = tokio::spawn(client_handler(stream, sink, sender));
+    initialize_in_project(&mut default_server).await?;
+    default_server.load_configuration().await?;
+
+    for server in [&mut custom_server, &mut default_server] {
+        server
+            .open_named_document("statement(   );", uri!("project/document.js"), "javascript")
+            .await?;
+    }
+
+    assert!(!formats_project_document(&mut custom_server, "custom").await?);
+    assert!(formats_project_document(&mut default_server, "default").await?);
+
+    default_server.shutdown().await?;
+    default_reader.abort();
+    assert!(!formats_project_document(&mut custom_server, "custom-after-shutdown").await?);
+
+    custom_server.shutdown().await?;
+    custom_reader.abort();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_documents_follow_changes_of_the_configuration_path() -> Result<()> {
+    let factory = ServerFactory::new_with_fs(Arc::new(project_with_custom_configuration()));
+    let (service, client) = factory.create().into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(client_handler(stream, sink, sender));
+    initialize_in_project(&mut server).await?;
+
+    server
+        .open_named_document("statement(   );", uri!("project/document.js"), "javascript")
+        .await?;
+    assert!(formats_project_document(&mut server, "default").await?);
+
+    for (id, configuration_path, formats) in [
+        ("custom", Some("custom.json"), false),
+        ("default-again", None, true),
+    ] {
+        server
+            .load_configuration_with_settings(WorkspaceSettings {
+                configuration_path: configuration_path.map(str::to_string),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(formats_project_document(&mut server, id).await?, formats);
+    }
+
+    server.shutdown().await?;
+    reader.abort();
 
     Ok(())
 }
