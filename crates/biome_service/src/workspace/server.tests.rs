@@ -83,6 +83,7 @@ fn tsconfig_change_reresolves_existing_importers() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -204,6 +205,7 @@ fn scanned_lsp_workspace(
         .open_project(OpenProjectParams {
             path: BiomePath::new(project_path),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -272,6 +274,7 @@ fn assert_index_keeps_the_open_content(db_state: impl FnOnce(&LocalWorkspace) ->
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -360,6 +363,7 @@ fn lsp_workspace(files: &[(&str, &str)]) -> (LocalWorkspace, ProjectKey, Arc<Mem
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     (workspace, project_key, fs)
@@ -1173,6 +1177,7 @@ fn added_dependency_directory_reresolves_existing_importers() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -1288,6 +1293,7 @@ fn package_types_change_discovers_unrecorded_target() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -1384,6 +1390,7 @@ fn shared_manifest_refresh_preserves_project_settings_and_dependency_ownership()
         .open_project(OpenProjectParams {
             path: BiomePath::new("/first"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -1391,6 +1398,7 @@ fn shared_manifest_refresh_preserves_project_settings_and_dependency_ownership()
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -1548,6 +1556,7 @@ fn assert_settings_query_routes(db_state: fn(Arc<dyn FsWithResolverProxy>) -> Db
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -2031,6 +2040,7 @@ fn parser_options_change_parses_open_documents_again() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     let allow_comments = |allow_comments: bool| {
@@ -2346,6 +2356,7 @@ fn close_file_and_close_project_evict_cached_parsed_sources() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/other"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -2765,6 +2776,7 @@ fn change_file_resumes_module_update_after_cancellation() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
 
@@ -2896,6 +2908,7 @@ fn lsp_workspace_with_project(
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -3143,6 +3156,59 @@ fn scan_loads_configuration_after_client_settings_fail() {
         db.get_nested_settings(project_key, Utf8Path::new(FOLDER))
             .is_some()
     );
+}
+
+/// A project opened in a package doesn't share its settings with the project
+/// of the monorepo that contains the package.
+#[test]
+fn package_project_keeps_its_settings_from_the_monorepo_project() {
+    const PACKAGE: &str = "/project/packages/a";
+
+    let fs = Arc::new(MemoryFileSystem::default());
+    fs.insert(
+        Utf8PathBuf::from("/project/biome.json"),
+        br#"{ "root": true }"#,
+    );
+    fs.insert(
+        Utf8PathBuf::from(PACKAGE).join("biome.json"),
+        br#"{ "root": false }"#,
+    );
+    let (workspace, monorepo_key) =
+        lsp_workspace_with_project(&fs, ModuleGraphResolutionKind::Modules);
+    let open_package = |skip_root_search| {
+        workspace
+            .open_project(OpenProjectParams {
+                path: BiomePath::new(PACKAGE),
+                open_uninitialized: true,
+                skip_root_search,
+            })
+            .unwrap()
+            .project_key
+    };
+
+    assert_eq!(open_package(false), monorepo_key);
+    let package_key = open_package(true);
+    assert_ne!(package_key, monorepo_key);
+
+    workspace
+        .update_settings(UpdateSettingsParams {
+            project_key: package_key,
+            workspace_directory: Some(BiomePath::new(PACKAGE)),
+            configuration: Configuration {
+                root: Some(false.into()),
+                ..Default::default()
+            },
+            extended_configurations: vec![],
+            module_graph_resolution_kind: ModuleGraphResolutionKind::Modules,
+        })
+        .unwrap();
+    let db = workspace.get_db();
+    let has_settings = |key| {
+        db.get_nested_settings(key, Utf8Path::new(PACKAGE))
+            .is_some()
+    };
+    assert!(has_settings(package_key));
+    assert!(!has_settings(monorepo_key));
 }
 
 #[test]
@@ -3450,6 +3516,7 @@ fn vcs_ignore_refresh_keeps_concurrent_settings_updates() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     let update_settings = |formatter_enabled: bool| {
@@ -3537,6 +3604,7 @@ fn scanner_epoch_queues_setters_without_cancelling_scan() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -3661,6 +3729,7 @@ fn incremental_index_retries_pending_write() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -3770,6 +3839,7 @@ fn retrying_workspace_does_not_retry_project_scan() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/project"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap();
     workspace
@@ -7070,6 +7140,7 @@ fn virtual_documents_keep_client_project_contexts() {
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;
@@ -7167,6 +7238,7 @@ fn assert_virtual_document_rebinds_after_its_project_closes(
         .open_project(OpenProjectParams {
             path: BiomePath::new("/second"),
             open_uninitialized: true,
+            skip_root_search: false,
         })
         .unwrap()
         .project_key;

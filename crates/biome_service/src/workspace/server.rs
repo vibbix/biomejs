@@ -3754,7 +3754,9 @@ impl WorkspaceServerWithDb<'_> {
 
 impl Workspace for WorkspaceServerWithDb<'_> {
     fn open_project(&self, params: OpenProjectParams) -> Result<OpenProjectResult, WorkspaceError> {
-        let path = if params.open_uninitialized {
+        let path = if params.skip_root_search {
+            params.path.to_path_buf()
+        } else if params.open_uninitialized {
             let path = params.path.to_path_buf();
             self.find_project_root(params.path).unwrap_or(path)
         } else {
@@ -3902,14 +3904,25 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             .filter(|_| !params.configuration.extends_root())
             .map(|folder| folder.to_path_buf());
 
-        let result = self.apply_settings(params)?;
-
-        let mut folders = self.client_settings_folders.lock();
-        match folder {
-            Some(folder) => folders.insert(project_key, folder),
-            None => folders.remove(&project_key),
+        // Recorded before the settings apply, so that a scan that runs in between
+        // can't replace them with the configuration file of the folder.
+        let previous_folder = {
+            let mut folders = self.client_settings_folders.lock();
+            match folder {
+                Some(folder) => folders.insert(project_key, folder),
+                None => folders.remove(&project_key),
+            }
         };
-        Ok(result)
+
+        let result = self.apply_settings(params);
+        if result.is_err() {
+            let mut folders = self.client_settings_folders.lock();
+            match previous_folder {
+                Some(folder) => folders.insert(project_key, folder),
+                None => folders.remove(&project_key),
+            };
+        }
+        result
     }
 
     fn close_project(&self, params: CloseProjectParams) -> Result<(), WorkspaceError> {
